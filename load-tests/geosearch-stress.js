@@ -2,7 +2,9 @@ import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { Trend, Rate, Counter } from 'k6/metrics';
 
-const RIDER_TOKEN = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6IjY5YzgzOTcyOTI0OWVlNzM5YjBhZjc5MSIsInJvbGUiOiJyaWRlciIsImlhdCI6MTc3NDc2MDc2OSwiZXhwIjoxNzc0NzYxNjY5fQ.xhhWHOQawdYjLsdJZv7C5SX7xquigbaoL-yPZh5WEeU';
+// Supply a rider JWT via environment — never hardcode tokens in source:
+//   k6 run -e RIDER_TOKEN=<jwt> load-tests/geosearch-stress.js
+const RIDER_TOKEN = __ENV.RIDER_TOKEN || '';
 const BASE_URL = 'http://localhost:3000';
 
 const geosearchDuration = new Trend('geosearch_duration');

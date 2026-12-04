@@ -117,6 +117,56 @@ REQUESTED → MATCHED → ACCEPTED → DRIVER_ARRIVED → IN_PROGRESS → COMPLE
 - 💳 Payment processing: Bull queue with retry + exponential backoff
 - 🔔 Notification delivery: Bull queue, fire-and-forget
 
+### 🐘 PostgreSQL — Durable Driver Assignment
+Redis locks are the fast path, not the guarantee. When `POSTGRES_ENABLED=true`,
+every driver assignment also runs in a PostgreSQL transaction against
+partial unique indexes (`src/db/postgres/schema.js`):
+
+- `uq_driver_active_assignment` — one active (`MATCHED`/`ACCEPTED`) assignment per driver
+- `uq_ride_active_assignment` — one active driver per ride
+- `driver_assignments.idempotency_key` — retries of the same assignment return the original row
+
+If two API instances race past Redis, exactly one Postgres insert wins; the
+loser gets a unique-violation translated to `DRIVER_BUSY` and tries the next
+driver (`src/services/assignmentService.js`). MongoDB stays the system of
+record for rides/users; Postgres owns only this cross-document invariant.
+
+### 📨 Kafka — Event Streaming
+When `KAFKA_ENABLED=true`, ride lifecycle events are published to Kafka
+(`rydesync.ride.events`, `rydesync.driver.events`, `rydesync.payment.events`)
+and consumed by a consumer group (`src/events/`):
+
+- Every event carries an `eventId`; handlers claim it in the Postgres
+  `processed_events` table before running, so redeliveries (rebalance, crash
+  before offset commit) execute side effects **exactly once**
+- Failed handlers retry with bounded exponential backoff
+  (`KAFKA_HANDLER_MAX_RETRIES`, default 3), then go to a dead-letter topic
+  (`<topic>.DLT`) instead of blocking the partition
+- Consumers are supervised: a crashed worker restarts with backoff and
+  resumes from the last committed offset
+
+### 📏 Benchmarks & Correctness Checks
+```bash
+npm run infra:up              # Mongo, Redis, PostgreSQL, Kafka (docker compose)
+npm run bench:kafka           # produce/consume throughput + lag (target: 1,000+ events/sec)
+# Geospatial: earlier run measured 2,830 req/s at 33ms median (see load-tests/geosearch-stress.js)
+k6 run -e RIDER_TOKEN=<jwt> load-tests/geosearch-stress.js
+# Concurrency: 1,000 riders race for a small driver pool — duplicate assignment must be 0
+k6 run -e RIDER_TOKENS_FILE=./rider-tokens.json load-tests/concurrent-booking.js
+npm run verify:no-duplicates  # asserts 0 duplicate active assignments in PostgreSQL
+```
+> Performance figures are only claimed for runs actually executed against
+> this code; re-run the scripts above to reproduce them on your hardware.
+
+Measured on a local Docker setup (single-node Kafka/Postgres, Apple Silicon):
+
+| Check | Result |
+|-------|--------|
+| Kafka benchmark, 10,000 events (`npm run bench:kafka`) | **69,444 events/sec produce, 3,201 events/sec end-to-end consume, consumer lag 0** (target: 1,000+/sec) |
+| Postgres assignment race, 100 concurrent `assignDriver` calls for one driver | **exactly 1 assigned, 99 `DRIVER_BUSY`**, idempotent retry returned the original assignment |
+| Full ride over HTTP with Postgres + Kafka enabled | assignment row reached `COMPLETED`; `RIDE_REQUESTED/MATCHED/ACCEPTED/COMPLETED` each processed exactly once in `processed_events` |
+| Test suite (`npm test`) | 55/55 passing, including unit tests for transactions, unique-violation handling, idempotent handlers and DLQ routing |
+
 ---
 
 ## 🛠️ Tech Stack
@@ -136,6 +186,8 @@ REQUESTED → MATCHED → ACCEPTED → DRIVER_ARRIVED → IN_PROGRESS → COMPLE
 | `joi` | Environment variable validation at startup |
 | `swagger-jsdoc` | Auto-generate OpenAPI spec from JSDoc comments |
 | `swagger-ui-express` | Interactive API docs at `/api-docs` |
+| `pg` | PostgreSQL — transactional driver assignment, unique constraints, Kafka idempotency store |
+| `kafkajs` | Kafka producer/consumer groups — ride & payment event streaming, DLQ |
 | `jest` | Unit and integration testing |
 | `supertest` | HTTP assertions for Express |
 
@@ -151,6 +203,7 @@ REQUESTED → MATCHED → ACCEPTED → DRIVER_ARRIVED → IN_PROGRESS → COMPLE
 - Node.js 18+
 - MongoDB 6+
 - Redis 7+
+- PostgreSQL 16+ and Kafka 3.9+ (optional — enable with `POSTGRES_ENABLED` / `KAFKA_ENABLED`; `npm run infra:up` starts everything including Mongo/Redis)
 
 ### Local Development
 

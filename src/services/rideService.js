@@ -6,6 +6,22 @@ const logger = require('../utils/logger');
 const { getSurgeMultiplier, incrementDemand, decrementDemand } = require('./surgeService');
 const { paymentQueue, notificationQueue } = require('../jobs/queues');
 const { calculateFare } = require('./fareService');
+const assignmentService = require('./assignmentService');
+const { publishEventSafely } = require('../events/producer');
+const { EVENT_TYPES } = require('../events/topics');
+
+const publishRideEvent = async (type, ride, extra = {}) => {
+  await publishEventSafely(type, {
+    key: ride._id.toString(),
+    payload: {
+      rideId: ride._id.toString(),
+      riderId: ride.rider.toString(),
+      driverId: ride.driver ? ride.driver.toString() : null,
+      status: ride.status,
+      ...extra,
+    },
+  });
+};
 
 const LOCK_TTL = 30;
 
@@ -89,6 +105,8 @@ const requestRide = async (riderId, pickupCoords, destinationCoords, pickupAddre
     },
   });
 
+  await publishRideEvent(EVENT_TYPES.RIDE_REQUESTED, ride);
+
   const matchedDriver = await tryMatchDriver(ride);
 
   if (!matchedDriver) {
@@ -116,6 +134,22 @@ const tryMatchDriver = async (ride) => {
       continue;
     }
 
+    // Durable guarantee behind the Redis fast path: a Postgres transaction
+    // against a partial unique index. If another instance already assigned
+    // this driver, release the Redis lock and try the next driver.
+    const assignment = await assignmentService.assignDriver({
+      rideId: ride._id.toString(),
+      driverId,
+      riderId: ride.rider.toString(),
+      idempotencyKey: `assign:${ride._id.toString()}:${driverId}`,
+    });
+
+    if (!assignment.assigned) {
+      logger.warn(`Driver ${driverId} rejected by Postgres (${assignment.reason}), trying next`);
+      await releaseLock(driverId);
+      continue;
+    }
+
     ride.driver = driverId;
     ride.currentDriverIndex = i;
     ride.transitionTo('MATCHED');
@@ -132,6 +166,7 @@ const tryMatchDriver = async (ride) => {
     }
 
     logger.info(`Ride ${ride._id} matched with driver ${driverId}`);
+    await publishRideEvent(EVENT_TYPES.RIDE_MATCHED, ride, { driverId });
     return driverId;
   }
 
@@ -162,6 +197,12 @@ const respondToRide = async (driverId, rideId, accept) => {
   if (accept) {
     ride.transitionTo('ACCEPTED');
     await ride.save();
+    await assignmentService.transitionAssignment({
+      rideId: ride._id.toString(),
+      driverId,
+      status: 'ACCEPTED',
+    });
+    await publishRideEvent(EVENT_TYPES.RIDE_ACCEPTED, ride, { driverId });
     await releaseLock(driverId);
 
     const io = getIO();
@@ -186,6 +227,11 @@ const respondToRide = async (driverId, rideId, accept) => {
   }
 
   await releaseLock(driverId);
+  await assignmentService.transitionAssignment({
+    rideId: ride._id.toString(),
+    driverId,
+    status: 'RELEASED',
+  });
   logger.info(`Driver ${driverId} rejected ride ${rideId}`);
 
   ride.driver = null;
@@ -259,6 +305,12 @@ const updateRideStatus = async (driverId, rideId, newStatus) => {
   }
 
   if (newStatus === 'COMPLETED') {
+    await assignmentService.transitionAssignment({
+      rideId: ride._id.toString(),
+      driverId,
+      status: 'COMPLETED',
+    });
+    await publishRideEvent(EVENT_TYPES.RIDE_COMPLETED, ride, { driverId });
     await calculateFare(rideId);
 
     const updatedRide = await Ride.findById(rideId);
@@ -322,6 +374,15 @@ const cancelRide = async (userId, rideId, role, reason) => {
   ride.cancelReason = reason || 'No reason provided.';
   await ride.save();
 
+  if (ride.driver) {
+    await assignmentService.transitionAssignment({
+      rideId: ride._id.toString(),
+      driverId: ride.driver.toString(),
+      status: 'CANCELLED',
+    });
+  }
+  await publishRideEvent(EVENT_TYPES.RIDE_CANCELLED, ride, { cancelledBy: role });
+
   if (ride.pickup && ride.pickup.coordinates) {
     await decrementDemand(ride.pickup.coordinates[0], ride.pickup.coordinates[1]);
   }
@@ -364,4 +425,7 @@ module.exports = {
   updateRideStatus,
   cancelRide,
   getRide,
+  tryMatchDriver,
+  acquireLock,
+  releaseLock,
 };
