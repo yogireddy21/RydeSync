@@ -15,7 +15,7 @@ RydeSync is a **backend-only, monolithic Node.js ride-dispatch system** (an Uber
 - **Exactly-one driver assignment** enforced at two layers: a Redis `SET NX` distributed lock (fast path) and a **PostgreSQL transaction against partial unique indexes** (durable guarantee).
 - **A strict ride-lifecycle state machine** (`REQUESTED → MATCHED → ACCEPTED → DRIVER_ARRIVED → IN_PROGRESS → COMPLETED`, with `CANCELLED` reachable from every non-terminal state) enforced in the Mongoose model itself.
 - **Real-time tracking** over Socket.io rooms, **dynamic surge pricing** recomputed every 10 s per zone, **wallet payments with a double-entry-style ledger** processed asynchronously through Bull queues, and **ride/payment event streaming through Kafka** with idempotent consumers, bounded retries and dead-letter topics.
-- **55 automated tests** (Jest + Supertest integration tests against real Mongo/Redis, plus unit tests with faked pg/Kafka clients), k6 load-test scripts, a Docker Compose stack (Mongo, Redis, PostgreSQL 16, Kafka 3.9 KRaft), and measured benchmarks (Kafka: 3,201 events/sec end-to-end locally; Postgres: 100-way concurrent assignment race yields exactly 1 winner).
+- **55 automated tests** (Jest + Supertest integration tests against real Mongo/Redis, plus unit tests with faked pg/Kafka clients; 48/55 pass standalone — the 7 wallet tests additionally need a running worker process, see Appendix A.3), k6 load-test scripts, a Docker Compose stack (Mongo, Redis, PostgreSQL 16, Kafka 3.9 KRaft), and measured benchmarks (Kafka: 3,201 events/sec end-to-end locally; Postgres: 100-way concurrent assignment race yields exactly 1 winner).
 
 **Architecture in one line:** a layered Express monolith (`routes → controllers → services → models`) backed by four data systems, each chosen for one job — MongoDB (system of record), Redis (hot geospatial/lock/session state), PostgreSQL (one cross-document invariant + event idempotency), Kafka (event streaming) — plus Bull (Redis-backed job queues) and Socket.io (push).
 
@@ -444,7 +444,7 @@ Demand via expiring counters, supply via live geo count, multiplier via stepwise
 |---|---|---|
 | Kafka produce / end-to-end consume | 69,444 ev/s / **3,201 ev/s**, lag 0, 10k events | `npm run bench:kafka` (`scripts/benchmark-kafka.js`), local single-node KRaft, Dec 2026 run recorded in README |
 | Postgres assignment race | 100 concurrent → **1 assigned, 99 DRIVER_BUSY** | ad-hoc race script against `assignmentService` + `npm run verify:no-duplicates` (0 duplicates) |
-| Full test suite | **55/55 pass** | `npm test` (needs local Mongo+Redis) |
+| Full test suite | **48/55 standalone; 55/55 with a worker process running** | `npm test` (needs local Mongo+Redis; wallet suite needs Bull workers from `node server.js` — Appendix A.3) |
 | Geosearch throughput | "2,830 req/s, 33 ms median" | **Pre-existing claim** from an earlier manual k6 run (commit `9883749`); script exists (`load-tests/geosearch-stress.js`, 1,000-VU ramp) but was not re-run for this document — treat as unverified until re-measured |
 | API latency percentiles | — | **Not measured.** No APM/metrics exist; do not quote any p95/p99 for REST endpoints |
 
@@ -530,7 +530,7 @@ Demand via expiring counters, supply via live geo count, multiplier via stepwise
 
 1. Eliminated duplicate driver assignment under concurrency, as measured by **exactly 1 winner out of 100 simultaneous assignment attempts (99 rejected `DRIVER_BUSY`)**, by layering a PostgreSQL transaction with partial unique indexes (`uq_driver_active_assignment`) behind a Redis `SET NX` distributed lock in Node.js.
    *Evidence: race run against `src/services/assignmentService.js`; `npm run verify:no-duplicates` → 0. Reproduce: §11.5.*
-2. Built a real-time ride-dispatch backend (matching, lifecycle state machine, surge pricing, wallet payments with ledger, live tracking) with **55/55 automated tests passing**, using Node.js/Express, MongoDB, Redis GEOSEARCH, PostgreSQL, Kafka, Bull queues and Socket.io.
+2. Built a real-time ride-dispatch backend (matching, lifecycle state machine, surge pricing, wallet payments with ledger, live tracking) with **55 automated tests (55/55 with workers running, 48/55 standalone — Appendix A.3)**, using Node.js/Express, MongoDB, Redis GEOSEARCH, PostgreSQL, Kafka, Bull queues and Socket.io.
    *Evidence: `npm test` (`tests/` — 35 HTTP integration + 20 unit).*
 3. Delivered an idempotent Kafka event pipeline sustaining **3,201 events/sec end-to-end with zero consumer lag (10,000-event local benchmark)**, using consumer groups, `eventId` deduplication in PostgreSQL, bounded exponential-backoff retries and dead-letter topics.
    *Evidence: `npm run bench:kafka` (`scripts/benchmark-kafka.js`); single-node local Kafka — state the environment if asked.*
@@ -573,7 +573,7 @@ Demand via expiring counters, supply via live geo count, multiplier via stepwise
 
 1. **Eliminated duplicate driver assignment under concurrency — exactly 1 winner in a 100-way concurrent race — by combining a Redis `SET NX` lock with a PostgreSQL partial-unique-index transaction in a Node.js ride-dispatch service.**
 2. **Built an idempotent Kafka pipeline (consumer groups, PostgreSQL event deduplication, bounded retries + DLQ) benchmarked at 3,201 events/sec end-to-end with zero lag.**
-3. **Implemented a full ride-hailing backend — Redis GEOSEARCH matching, state-machine ride lifecycle, surge pricing, Bull-queue payments with ledger, Socket.io tracking — with 55/55 tests passing across MongoDB, Redis, PostgreSQL and Kafka.**
+3. **Implemented a full ride-hailing backend — Redis GEOSEARCH matching, state-machine ride lifecycle, surge pricing, Bull-queue payments with ledger, Socket.io tracking — with 55 automated tests across MongoDB, Redis, PostgreSQL and Kafka (validation conditions in Appendix A).**
 
 *Interview-safety rule: each of these can be demoed live in under 5 minutes (`npm test`, `npm run bench:kafka`, the PG race). If you can't demo it, don't print it.*
 
@@ -753,9 +753,109 @@ Managed, city-partitioned everything: stateless API on k8s behind LB; Redis Clus
 >
 > **Trade-offs and honesty (60 s).** "I chose a layered monolith and four data stores deliberately — each store owns one access pattern — and I can defend the simpler Postgres-only alternative too. The weaknesses are concrete: the payment job isn't idempotent yet, so a mid-job crash could double-pay — the fix is a unique ledger index plus a Mongo transaction; Socket.io rooms are in-memory because I haven't wired the Redis adapter, so real-time is single-instance today; fare distance is never computed, so per-kilometre pricing is effectively zero until I add a haversine or a maps provider; and publishing to Kafka isn't atomic with the ride commit, which is what a transactional outbox would solve. At a hundred times the traffic I'd shard the geo keys by city, wire the socket adapter, split workers out of the API process, and scale Kafka partitions with handler cost — the patterns stay, the deployment grows."
 >
-> Close: "Everything I just claimed is reproducible: `npm test` for the fifty-five tests, the Kafka benchmark script, and a verifier that asserts zero duplicate assignments in Postgres."
+> Close: "Everything I just claimed is reproducible — Appendix A of my project doc lists the exact command, environment and pass criteria for every number, including the ones that need a re-run."
 
 ---
+
+---
+
+## Appendix A — How Every Number Was Produced & How to Validate It
+
+*This appendix is the evidence pack behind every metric quoted in this document and in the resume bullets. For each number: where it came from, the exact method and formula, the environment, the raw result recorded, how confident you should be, and the precise steps (with pass/fail criteria) to reproduce it. Numbers are re-validated on 2026-12-04; two independent Kafka runs and the test-suite investigation below are from that re-validation.*
+
+### A.1 Master provenance table
+
+| # | Number quoted | Source | Method (one line) | Environment | Confidence / status |
+|---|---|---|---|---|---|
+| 1 | Kafka **3,201 → 3,183 events/sec** end-to-end | `scripts/benchmark-kafka.js`, two runs | time to produce **and** consume 10,000 keyed events; `events ÷ total elapsed` | Local Docker Kafka 3.9 KRaft (1 broker, 3 partitions), Apple Silicon laptop, Node 22 | **Reproduced twice** (variance <1% on consume). Valid for this setup only |
+| 2 | Kafka **69,444 → 61,728 events/sec** produce-only | same script | batched `producer.send` (500/batch); `events ÷ produce elapsed` | same | Reproduced twice (variance ~11% — laptop noise). Produce-only, not end-to-end |
+| 3 | Kafka consumer **lag 0** | same script, Admin API `fetchOffsets` | `Σ (high watermark − committed offset)` across 3 partitions at snapshot | same | Reproduced; expected — snapshot is taken after catch-up begins |
+| 4 | Kafka consume latency **p50 ≈ 3,017 ms** | same script | `consumer receive time − envelope.occurredAt` per event | same | Real but **misleading if quoted alone**: at 3.2k ev/s the last events queue ~3 s behind 10k messages; this is saturation queueing delay, not per-message processing time. Quote throughput, not this latency |
+| 5 | Postgres race: **1 assigned / 99 DRIVER_BUSY / 0 duplicates** | ad-hoc race script over `assignmentService.assignDriver` (100× `Promise.all`, same driver) + `npm run verify:no-duplicates` | count outcomes; verifier groups active rows by driver/ride | Local Docker Postgres 16.4, pool max 10 | **Reproduced twice** (38 ms for 100 attempts on re-run). The strongest number in the project |
+| 6 | Tests: **48/55 standalone, 55/55 with workers, 20/20 unit** | `npm test`; `npx jest tests/assignmentService.test.js tests/kafkaEvents.test.js`; wallet suite with/without `node server.js` | Jest counts | Local Mongo + Redis running | **Reproduced both ways** — see A.3 for the worker dependency that decides 48 vs 55 |
+| 7 | Full-ride flow: **201/200s, assignment COMPLETED, 4 event types ×1 in `processed_events`** | manual HTTP script against server booted with `POSTGRES_ENABLED=true KAFKA_ENABLED=true`, then SQL inspection | register→online→request→respond→3× status; `SELECT` on both PG tables | Local Compose stack | Reproduced once end-to-end; repeatable with A.5 steps |
+| 8 | Geosearch **"2,830 req/s, 33 ms median"** | **Not measured in this audit.** Commit message of `9883749` (pre-existing) | presumably `load-tests/geosearch-stress.js` (k6, 1,000-VU ramp) | unknown / unrecorded | **Unverified — and inconsistent with the committed code** (A.6). Do not quote until re-run with A.6 protocol |
+| 9 | Surge/mixed **"3,600 rps / 3,882 rps"** (old commit messages) | commit `9883749` message only | k6 `surge-stress.js` / `mixed-workload.js` | unknown | **Unverified**, same caveat as #8 |
+| 10 | Money split **80/20**, fare **₹50 + ₹12/km + ₹2/min**, tokens **15 m/7 d**, lock **30 s**, surge **10 s**, persist **30 s**, retries **3** | source constants | read the code: `paymentWorker.js` (`PLATFORM_FEE_PERCENT=20`), `fareService.js`, `authService.js`, `rideService.js` (`LOCK_TTL=30`), `server.js` intervals, `rideService` Bull `attempts:3` | n/a | **Exact** — these are configuration, not measurements. Anyone can verify by opening the file |
+| 11 | Target **1,000+ events/sec**, **1,000 concurrent users** | design targets in the original project spec | compare measured #1 (3.2× target met); concurrency *target* addressed by script #5 at service level (100-way) and scripted at HTTP level (A.7) | — | Target vs measured must never be conflated in the resume |
+
+### A.2 Kafka numbers — how they were produced (validate #1–#4)
+
+**Script anatomy (`scripts/benchmark-kafka.js`):** creates a fresh topic per run (`rydesync.benchmark.events.<timestamp>`, 3 partitions) so stale events can't pollute latency; starts a consumer group (`fromBeginning:true`) *before* producing; produces 10,000 envelopes in batches of 500; stops the produce clock when the last batch is acked; resolves when the consumer has seen all 10,000; samples lag via the Admin API; prints one JSON object.
+
+**Formulas:**
+- `produceEventsPerSec = 10,000 ÷ produceElapsedSeconds` (broker-ack bound)
+- `endToEndEventsPerSec = 10,000 ÷ (lastConsumedAt − produceStart)` (the honest headline)
+- `consumerLagAtSnapshot = Σ max(0, high − offset)` (empty offsets, `-1`, are skipped — an early version returned `null` from `NaN`; fixed)
+
+**Recorded runs:** Run 1 (2026-12-04): produce 69,444/s, end-to-end **3,201/s**, lag 0. Run 2 (re-validation, after a broker restart): produce 61,728/s, end-to-end **3,183/s**, lag 0. Two caveats recorded for honesty: (a) the first attempt after a cold broker start fails with *"This is not the correct coordinator for this group"* — wait ~30 s after `docker compose up` before running; (b) the consumer handler in the benchmark is a counter increment, so 3.2k/s is a *pipeline* ceiling, not a promise for handlers that write to databases.
+
+**Reproduce / validate:**
+```bash
+npm run infra:up            # mongo, redis, postgres, kafka
+sleep 30                    # let the group coordinator settle
+BENCH_EVENTS=10000 npm run bench:kafka
+```
+**Pass criteria:** `targetMet: true` (end-to-end ≥ 1,000/s) and `consumerLagAtSnapshot: 0`. **Vary it:** `BENCH_EVENTS=50000`, `BENCH_BATCH=100` — watch produce vs end-to-end diverge; kill the broker mid-run to see failure behaviour (the benchmark itself will fail loudly, by design).
+
+### A.3 Test numbers — how 48 vs 55 happens (validate #6)
+
+**The discovery:** standalone `npm test` gives **48 passed / 7 failed**, all 7 in `tests/wallet.test.js` (balances 0, no ledger entries). Root cause: the wallet suite completes a ride and waits 3 s for Bull to pay — but Bull *workers* are only registered when `server.js` runs (`require('./src/jobs/paymentWorker')`); the tests import `src/app`, which never loads workers, so payment jobs sit in Redis unprocessed. The one earlier 55/55 run happened *accidentally* because a manually started server was consuming the same queues in parallel. With `node server.js` running against the same Mongo/Redis, the identical suite passes **7/7**, and the full suite is **55/55**.
+
+**Why this matters to you:** (1) never quote "55/55" without the condition; the defensible phrasing is *"55 automated tests; 48 pass standalone and the 7 payment/notification integration tests pass when the worker process is running"*; (2) it's a great interview story about hidden inter-process test coupling; (3) the proper fix is importing the workers in the test setup (or extracting worker registration), after which standalone `npm test` should be 55/55 deterministically.
+
+**Reproduce / validate:**
+```bash
+# terminal 1: local Mongo + Redis up (npm run infra:up), then
+node server.js
+# terminal 2:
+npm test                    # expect 55/55
+# kill the server, flush Redis, re-run:
+npm test                    # expect 48/55, wallet suite failing on zero balances
+npx jest tests/assignmentService.test.js tests/kafkaEvents.test.js --runInBand --forceExit
+                            # expect 20/20 anywhere (faked pg/Kafka clients)
+```
+
+### A.4 Postgres race number — how it was produced (validate #5)
+
+**Method:** `initPostgresSchema` → `TRUNCATE driver_assignments` → fire **100 concurrent** `assignDriver` calls (`Promise.all`) with *different* rideIds and idempotency keys but the **same** `driverId` → count outcomes → retry the winner's exact call (same idempotency key) → inspect. Each call is `BEGIN → SELECT by key → INSERT → COMMIT` against the partial unique index; losers receive SQLSTATE `23505` on `uq_driver_active_assignment`, translated to `DRIVER_BUSY`.
+
+**Recorded (both runs):** `attempts:100, assigned:1, driverBusy:99` (re-run elapsed 38 ms), idempotent retry → `{assigned:true, duplicate:true}`; verifier output: `driversWithMultipleActiveAssignments:0, ridesWithMultipleActiveAssignments:0, activeAssignments:1`.
+
+**Reproduce / validate:** start Postgres (`npm run infra:up`), then run the same 100-call race against `createAssignmentService({pool})` (the unit test file `tests/assignmentService.test.js` shows the call shape with a fake pool; point it at a real pool for the live version), finishing with:
+```bash
+POSTGRES_ENABLED=true PGPASSWORD=rydesync_local_dev npm run verify:no-duplicates
+```
+**Pass criteria:** exactly 1 assigned, the rest `DRIVER_BUSY`, verifier reports two zeroes. **Scale the argument:** raise to 1,000 attempts and multiple API processes — the index, not the process, is what makes the count stay 1; the Redis lock only reduces how many attempts reach the database.
+
+### A.5 Full-stack flow evidence (validate #7)
+
+Boot with `POSTGRES_ENABLED=true PGPASSWORD=rydesync_local_dev KAFKA_ENABLED=true KAFKA_BROKERS=localhost:9092 node server.js` (startup log must show `postgresConnected`, `kafkaTopicsReady`, `kafkaConsumerStarted`, `serverStarted` — the consumer join can take ~30 s on first group creation). Register a rider and driver, driver online, request/respond/advance to `COMPLETED` over HTTP, then:
+```sql
+SELECT ride_id, driver_id, status FROM driver_assignments ORDER BY created_at DESC LIMIT 3;  -- expect COMPLETED
+SELECT event_type, COUNT(*) FROM processed_events GROUP BY 1;  -- RIDE_REQUESTED/MATCHED/ACCEPTED/COMPLETED = 1 each
+```
+The four counts being exactly 1 is the exactly-once-effects claim made visible. (On the first-ever boot this flow also exposed — and fixed — the missing-topic consumer crash; watch for `kafkaConsumerRestarting` in logs if topics weren't created.)
+
+### A.6 The 2,830 req/s geosearch claim — status and honest re-validation (validate #8, #9)
+
+**Status: unverified, and not reproducible as committed.** Evidence: the figure exists only in an old commit message; the script's thresholds assume HTTP 200s at up to 1,000 VUs; but `src/app.js` has applied a **global 100 requests / 15 min / IP** limiter since Phase 1. Live probe (2026-12-04): 150 rapid `GET /driver/nearby` calls from one IP returned **99×401/51×429** — after the first 100 requests the limiter, not Redis, answers. A 2,830 req/s run therefore could only have happened with the limiter disabled/changed by uncommitted local edits, or against Redis directly — either way, *as committed*, quoting "2,830 req/s at 33 ms median" in an interview is unsafe.
+
+**Honest re-validation protocol (pick one, record which):**
+1. **API-level (product truth):** make the limiter env-configurable (`RATE_LIMIT_MAX` in `src/config/env.js`), raise it *only* for the bench run, seed ≥1 online driver and a fresh rider token, then `k6 run -e RIDER_TOKEN=<jwt> load-tests/geosearch-stress.js`. Record `http_reqs/s`, `geosearch_duration` p50/p95/p99, `http_req_failed`, hardware, and Redis/Mongo placement. Expect a far lower ceiling than 2,830 (Express + auth's Redis blacklist `GET` + Mongo user load per request are all in the path).
+2. **Redis-level (component truth):** benchmark `GEOSEARCH` directly (`redis-benchmark` with a custom GEOSEARCH command, or a small ioredis loop) with 50k seeded drivers. This isolates the sorted-set claim the architecture actually makes.
+Report the result as *"GEOSEARCH sustains X req/s at Y ms p50 (method 1|2, local, N drivers)"* — or drop the number from the resume. The same protocol applies to the old surge/mixed-workload figures.
+
+### A.7 1,000-concurrent-user booking — how to validate the target (validate #11)
+
+`load-tests/concurrent-booking.js` fires 1,000 k6 VUs at `POST /rides/request` against a small driver pool and fails the run if any driverId is matched twice; `npm run verify:no-duplicates` then proves the durable store agrees. **Status: script-ready, not yet executed** (needs a `rider-tokens.json` of test JWTs and the A.6 rate-limit problem solved first — the limiter would 429 the run). Pass criteria: k6 `duplicate_driver_assignments == 0`, no 5xx above threshold, verifier zeroes. Until this runs, the resume-safe claim is the *service-level* one (A.4: 100-way race → 1 winner), not "validated with 1,000 concurrent users".
+
+### A.8 Environment & reproducibility notes (read before quoting anything)
+
+- All measured numbers are **single-laptop, local-Docker** figures (Apple Silicon, Node 22.11, mongo:7.0.14, redis:7.4.1-alpine, postgres:16.4-alpine, apache/kafka:3.9.0 single-node KRaft). They demonstrate orders of magnitude and correctness, not production capacity.
+- Variance observed: Kafka end-to-end 3,183–3,201/s (<1%); produce 61.7k–69.4k/s (~11%, laptop scheduling noise). Always quote the end-to-end figure with "≈3.2k".
+- Cold-start traps: Kafka group coordinator needs ~30 s after broker start; Socket/Kafka consumer first join ~30 s; rate limiter pollutes any from-localhost HTTP load test; wallet tests need a worker process (A.3).
+- Every claim in this document falls into exactly one bucket: **measured & reproduced** (#1–#7, #10), **target** (#11), or **inherited & unverified** (#8–#9). Keep them in those buckets on the resume and in the interview room.
 
 *Document generated from a full source audit of yogireddy21/RydeSync @ `95cc8a4` (plus this file). Claims marked [GAP] are places where documentation/README and code disagree — the code is the truth, and this document follows the code.*
 
